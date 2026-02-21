@@ -10,6 +10,7 @@ import { backfillAllEventTeamIds } from './tasks/backfillEventTeamIds';
 import { espnLeagueTodaySummary } from './lib/espnHasGamesToday';
 import { supabaseAdmin } from './lib/supabaseAdmin';
 import { acquireLock, releaseLock } from './lib/ingestLock';
+import { ingestRostersForSport, ingestRosterForTeam, ingestAllRosters } from './ingest/rosters';
 
 const app = express();
 
@@ -437,6 +438,127 @@ async function runInitialIngestion() {
   }
 }
 
+// --- Roster ingestion endpoints ---
+
+// Ingest all team rosters for a sport
+app.get('/ingest/:sport/rosters', async (req, res) => {
+  const sport = String(req.params.sport).toUpperCase();
+  const validSports = LEAGUES.map(l => l.sport);
+  if (!validSports.includes(sport)) {
+    return res.status(400).json({ ok: false, error: `Unknown sport: ${sport}. Available: ${validSports.join(', ')}` });
+  }
+
+  const owner = `lightsail:${os.hostname()}:roster-${sport}`;
+  const lock = await acquireLock(owner, 600);
+  if (!lock.ok) {
+    return res.status(429).json({ ok: false, error: 'INGEST_LOCKED', lock });
+  }
+
+  try {
+    const result = await ingestRostersForSport(sport);
+    return res.json({ ok: true, ...result });
+  } catch (e: any) {
+    return res.status(500).json({ ok: false, error: e?.message || 'roster ingest failed' });
+  } finally {
+    await releaseLock(owner);
+  }
+});
+
+// Ingest roster for a single team
+app.get('/ingest/:sport/rosters/team/:teamId', async (req, res) => {
+  const sport = String(req.params.sport).toUpperCase();
+  const teamId = req.params.teamId;
+
+  try {
+    const result = await ingestRosterForTeam(sport, teamId);
+    return res.json({ ok: true, ...result });
+  } catch (e: any) {
+    return res.status(500).json({ ok: false, error: e?.message || 'roster ingest failed' });
+  }
+});
+
+// Debug: player count per sport
+app.get('/debug/:sport/players/count', async (req, res) => {
+  const sport = String(req.params.sport).toUpperCase();
+
+  try {
+    const { count, error } = await supabaseAdmin
+      .from('sports_players')
+      .select('id', { count: 'exact', head: true })
+      .eq('sport', sport);
+
+    if (error) throw error;
+    return res.json({ ok: true, sport, count: count ?? 0 });
+  } catch (e: any) {
+    return res.status(500).json({ ok: false, error: e?.message });
+  }
+});
+
+// Debug: player count for all sports
+app.get('/debug/players/count', async (_req, res) => {
+  try {
+    const sports = ['NBA', 'NFL', 'MLB', 'NHL'];
+    const counts: Record<string, number> = {};
+
+    for (const sport of sports) {
+      const { count, error } = await supabaseAdmin
+        .from('sports_players')
+        .select('id', { count: 'exact', head: true })
+        .eq('sport', sport);
+
+      if (error) throw error;
+      counts[sport] = count ?? 0;
+    }
+
+    return res.json({ ok: true, counts, total: Object.values(counts).reduce((a, b) => a + b, 0) });
+  } catch (e: any) {
+    return res.status(500).json({ ok: false, error: e?.message });
+  }
+});
+
+// --- Roster cron functions ---
+
+async function runNightlyRosterRefresh() {
+  console.log('[Cron] Starting nightly roster refresh (all sports)...');
+
+  const owner = `lightsail:${os.hostname()}:cron-roster-nightly`;
+  const lock = await acquireLock(owner, 900);
+  if (!lock.ok) {
+    console.log(`[Cron] Roster refresh skipped - lock held by ${lock.locked_by}`);
+    return;
+  }
+
+  try {
+    const { results, totalPlayers } = await ingestAllRosters();
+    console.log(`[Cron] Nightly roster refresh complete: ${totalPlayers} total players across ${results.length} sports`);
+  } catch (error) {
+    console.error('[Cron] Nightly roster refresh failed:', error);
+  } finally {
+    await releaseLock(owner);
+  }
+}
+
+async function runHotRosterRefresh() {
+  console.log('[Cron] Starting hot roster refresh (NBA + NHL)...');
+
+  const owner = `lightsail:${os.hostname()}:cron-roster-hot`;
+  const lock = await acquireLock(owner, 600);
+  if (!lock.ok) {
+    console.log(`[Cron] Hot roster refresh skipped - lock held by ${lock.locked_by}`);
+    return;
+  }
+
+  try {
+    const nba = await ingestRostersForSport('NBA');
+    const nhl = await ingestRostersForSport('NHL');
+    console.log(`[Cron] Hot roster refresh complete: NBA=${nba.playersUpserted}, NHL=${nhl.playersUpserted}`);
+  } catch (error) {
+    console.error('[Cron] Hot roster refresh failed:', error);
+  } finally {
+    await releaseLock(owner);
+  }
+}
+
 async function main() {
   console.log('[Startup] Legacy Sports Service starting...');
   
@@ -465,6 +587,14 @@ async function main() {
   // Every night at 3 AM: full backfill (last 7 + next 7 days) for all leagues
   cron.schedule('0 3 * * *', runNightlyBackfill);
   console.log('[Startup] Cron job scheduled: nightly at 3 AM (full backfill, all leagues)');
+
+  // Every night at 4 AM: roster refresh for all sports
+  cron.schedule('0 4 * * *', runNightlyRosterRefresh);
+  console.log('[Startup] Cron job scheduled: nightly at 4 AM (roster refresh, all sports)');
+
+  // Every 6 hours: hot roster refresh for NBA + NHL
+  cron.schedule('0 */6 * * *', runHotRosterRefresh);
+  console.log('[Startup] Cron job scheduled: every 6 hours (hot roster refresh, NBA + NHL)');
   
   console.log('[Startup] Legacy Sports Service ready!');
 }
